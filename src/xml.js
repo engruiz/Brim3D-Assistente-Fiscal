@@ -19,6 +19,14 @@ const d4 = (n) => (Math.round((Number(n) || 0) * 10000) / 10000).toFixed(4);
 const d10 = (n) => (Number(n) || 0).toFixed(10);
 const tag = (name, value) => (value === undefined || value === null || value === "" ? "" : `<${name}>${value}</${name}>`);
 const T = (name, inner) => (inner ? `<${name}>${inner}</${name}>` : "");
+// Tag que SAI mesmo vazia (tag() apaga os campos vazios). Usada no idEstrangeiro: o layout permite <idEstrangeiro></idEstrangeiro>.
+const tagSempre = (name, value) => `<${name}>${value ?? ""}</${name}>`;
+
+/** Operação com o exterior: destinatário estrangeiro (UF "EX" ou dest.exterior). */
+export const ehExportacao = (p) => !!(p?.dest?.exterior || String(p?.dest?.uf || "").toUpperCase() === "EX");
+/** Identificação do comprador estrangeiro (passaporte, ID fiscal…): sem espaços, 5 a 20 caracteres, ou vazio. */
+export const idEstrangeiroLimpo = (s) => String(s ?? "").normalize("NFC").replace(/\s+/g, "");
+const UF_BR = new Set(Object.keys(UF_CODE));
 
 export const HOMOLOG_NOME = "NF-E EMITIDA EM AMBIENTE DE HOMOLOGACAO - SEM VALOR FISCAL";
 
@@ -40,16 +48,32 @@ export function validarPayload(p) {
   const e = [];
   const emp = p.empresa || {};
   const d = p.dest || {};
+  const exportacao = ehExportacao(p);
   if (onlyDigits(emp.cnpj).length !== 14) e.push("CNPJ da empresa inválido.");
   if (!emp.razao) e.push("Falta a razão social da empresa.");
   if (!onlyDigits(emp.ie)) e.push("Falta a inscrição estadual da empresa.");
   if (!emp.logradouro || !emp.bairro || !emp.municipio || !onlyDigits(emp.cod_municipio) || !emp.uf || onlyDigits(emp.cep).length !== 8)
     e.push("Endereço da empresa incompleto (rua, bairro, cidade, código IBGE, UF e CEP).");
-  const doc = onlyDigits(d.doc);
-  if (![11, 14].includes(doc.length)) e.push("CPF/CNPJ do cliente inválido ou ausente.");
   if (!d.nome) e.push("Falta o nome do cliente.");
-  if (!d.logradouro || !d.bairro || !d.municipio || String(onlyDigits(d.cod_municipio)).length !== 7 || !d.uf || onlyDigits(d.cep).length !== 8)
-    e.push("Endereço do cliente incompleto (rua, bairro, cidade com código IBGE, UF e CEP).");
+  if (exportacao) {
+    // Exportação: sem CPF/CNPJ, sem CEP de 8 dígitos e sem código IBGE.
+    const idE = idEstrangeiroLimpo(d.id_estrangeiro);
+    if (idE && (idE.length < 5 || idE.length > 20 || /[^!-ÿ]/.test(idE))) e.push("Identificação do comprador estrangeiro (passaporte/ID): use de 5 a 20 caracteres, sem espaços, ou deixe em branco.");
+    if (!d.logradouro || !d.municipio) e.push("Endereço do cliente no exterior incompleto (rua e cidade).");
+    if (!/^\d{1,4}$/.test(String(Number(onlyDigits(d.cod_pais)) || "")) || !d.pais) e.push("Falta o país do cliente (nome e código da tabela do BACEN).");
+    if (Number(onlyDigits(d.cod_pais)) === 1058) e.push("O país do destinatário é o Brasil: desligue a opção Exportação.");
+    const ex = p.exporta || {};
+    if (!UF_BR.has(String(ex.uf_saida || "").toUpperCase())) e.push("Exportação: informe a UF de saída do país (sigla de estado brasileiro, ex.: SP).");
+    if (!String(ex.local || "").trim()) e.push("Exportação: informe o local de embarque (ex.: Correios – Exporta Fácil).");
+    (p.itens || []).forEach((it, i) => {
+      if (it.cfop && !/^7\d{3}$/.test(String(it.cfop))) e.push(`Item ${i + 1}: na exportação o CFOP precisa começar com 7 (7101 ou 7102).`);
+    });
+  } else {
+    const doc = onlyDigits(d.doc);
+    if (![11, 14].includes(doc.length)) e.push("CPF/CNPJ do cliente inválido ou ausente.");
+    if (!d.logradouro || !d.bairro || !d.municipio || String(onlyDigits(d.cod_municipio)).length !== 7 || !d.uf || onlyDigits(d.cep).length !== 8)
+      e.push("Endereço do cliente incompleto (rua, bairro, cidade com código IBGE, UF e CEP).");
+  }
   if (!Array.isArray(p.itens) || p.itens.length === 0) e.push("A nota precisa de pelo menos 1 item.");
   (p.itens || []).forEach((it, i) => {
     if (!it.descricao) e.push(`Item ${i + 1}: falta a descrição.`);
@@ -76,7 +100,8 @@ export function montarNfe(p) {
   const d = p.dest;
   const tpAmb = p.ambiente === "producao" ? "1" : "2";
   const ufEmit = String(emp.uf).toUpperCase();
-  const ufDest = String(d.uf).toUpperCase();
+  const exportacao = ehExportacao(p);
+  const ufDest = exportacao ? "EX" : String(d.uf).toUpperCase();
   const cUF = UF_CODE[ufEmit];
   const dh = p.dhEmi || dhBrasilia();
   const aamm = dh.slice(2, 4) + dh.slice(5, 7);
@@ -86,8 +111,8 @@ export function montarNfe(p) {
   const chave = montarChave({ cUF, aamm, cnpj: emp.cnpj, serie, nNF, tpEmis: "1", cNF });
   const id = `NFe${chave}`;
   const idDest = ufDest === "EX" ? "3" : ufDest === ufEmit ? "1" : "2";
-  const docDest = onlyDigits(d.doc);
-  const indIEDest = String(d.ind_ie || (docDest.length === 11 ? "9" : "9"));
+  const docDest = exportacao ? "" : onlyDigits(d.doc);
+  const indIEDest = exportacao ? "9" : String(d.ind_ie || "9");
 
   // ---- itens e totais ----
   const brutos = p.itens.map((it) => r2(Number(it.qtd) * Number(it.valor_unit)));
@@ -99,14 +124,14 @@ export function montarNfe(p) {
     codigo: it.codigo || String(i + 1),
     descricao: it.descricao,
     ncm: onlyDigits(it.ncm),
-    cfop: String(it.cfop || (idDest === "1" ? "5102" : "6102")),
+    cfop: String(it.cfop || (idDest === "1" ? "5102" : idDest === "3" ? "7102" : "6102")),
     unidade: String(it.unidade || "UN").toUpperCase(),
     qtd: Number(it.qtd),
     vUn: Number(it.valor_unit),
     vProd: brutos[i],
     vDesc: descontos[i],
     vFrete: fretes[i],
-    csosn: String(it.csosn || "102"),
+    csosn: String(it.csosn || (exportacao ? "300" : "102")),
     origem: String(it.origem ?? "0"),
     info: it.info || "",
   }));
@@ -120,7 +145,7 @@ export function montarNfe(p) {
   // ---- ide ----
   const indPres = String(p.indPres || "9");
   const ide =
-    tag("cUF", cUF) + tag("cNF", cNF) + tag("natOp", txt(p.natOp || "Venda de mercadoria", 60)) + tag("mod", "55") +
+    tag("cUF", cUF) + tag("cNF", cNF) + tag("natOp", txt(p.natOp || (exportacao ? "Venda para o exterior" : "Venda de mercadoria"), 60)) + tag("mod", "55") +
     tag("serie", serie) + tag("nNF", nNF) + tag("dhEmi", dh) + tag("tpNF", "1") + tag("idDest", idDest) +
     tag("cMunFG", onlyDigits(emp.cod_municipio)) + tag("tpImp", "1") + tag("tpEmis", "1") + tag("cDV", chave.slice(-1)) +
     tag("tpAmb", tpAmb) + tag("finNFe", String(p.finNFe || "1")) +
@@ -141,14 +166,22 @@ export function montarNfe(p) {
     tag("IE", onlyDigits(emp.ie)) + tag("CRT", "4");
 
   // ---- destinatário ----
-  const dest =
-    (docDest.length === 11 ? tag("CPF", docDest) : tag("CNPJ", docDest)) +
-    tag("xNome", tpAmb === "2" ? HOMOLOG_NOME : txt(d.nome, 60)) +
-    T("enderDest",
-      tag("xLgr", txt(d.logradouro, 60)) + tag("nro", txt(d.numero || "S/N", 60)) + tag("xCpl", txt(d.complemento, 60)) +
+  // Exterior: idEstrangeiro no lugar de CPF/CNPJ (pode ir vazio), cMun 9999999 / xMun EXTERIOR / UF EX, sem CEP
+  // (cidade e código postal vão no complemento), país pela tabela do BACEN.
+  const cplExterior = [d.complemento, d.municipio, d.cep, d.regiao].map((x) => String(x ?? "").trim()).filter(Boolean).join(" - ");
+  const enderDest = exportacao
+    ? tag("xLgr", txt(d.logradouro, 60)) + tag("nro", txt(d.numero || "S/N", 60)) + tag("xCpl", txt(cplExterior, 60)) +
+      tag("xBairro", txt(d.bairro || "EXTERIOR", 60)) + tag("cMun", "9999999") + tag("xMun", "EXTERIOR") + tag("UF", "EX") +
+      tag("cPais", String(Number(onlyDigits(d.cod_pais)))) + tag("xPais", txt(d.pais, 60)) +
+      (onlyDigits(d.fone).length >= 6 ? tag("fone", onlyDigits(d.fone).slice(0, 14)) : "")
+    : tag("xLgr", txt(d.logradouro, 60)) + tag("nro", txt(d.numero || "S/N", 60)) + tag("xCpl", txt(d.complemento, 60)) +
       tag("xBairro", txt(d.bairro, 60)) + tag("cMun", onlyDigits(d.cod_municipio)) + tag("xMun", txt(d.municipio, 60)) +
       tag("UF", ufDest) + tag("CEP", onlyDigits(d.cep)) + tag("cPais", "1058") + tag("xPais", "BRASIL") +
-      (onlyDigits(d.fone).length >= 6 ? tag("fone", onlyDigits(d.fone).slice(0, 14)) : "")) +
+      (onlyDigits(d.fone).length >= 6 ? tag("fone", onlyDigits(d.fone).slice(0, 14)) : "");
+  const dest =
+    (exportacao ? tagSempre("idEstrangeiro", idEstrangeiroLimpo(d.id_estrangeiro)) : docDest.length === 11 ? tag("CPF", docDest) : tag("CNPJ", docDest)) +
+    tag("xNome", tpAmb === "2" ? HOMOLOG_NOME : txt(d.nome, 60)) +
+    T("enderDest", enderDest) +
     tag("indIEDest", indIEDest) +
     (indIEDest === "1" ? tag("IE", onlyDigits(d.ie)) : "") +
     tag("email", txt(String(d.email || "").split(/[;, ]+/)[0], 60));
@@ -162,8 +195,11 @@ export function montarNfe(p) {
       tag("vUnTrib", d10(it.vUn)) + (it.vFrete > 0 ? tag("vFrete", d2(it.vFrete)) : "") +
       (it.vDesc > 0 ? tag("vDesc", d2(it.vDesc)) : "") + tag("indTot", "1");
     const icms = T("ICMS", T("ICMSSN" + (it.csosn === "900" ? "900" : "102"), tag("orig", it.origem) + tag("CSOSN", it.csosn) + (it.csosn === "900" ? tag("modBC", "3") + tag("vBC", "0.00") + tag("pICMS", "0.0000") + tag("vICMS", "0.00") : "")));
-    const pis = T("PIS", T("PISOutr", tag("CST", "49") + tag("vBC", "0.00") + tag("pPIS", "0.0000") + tag("vPIS", "0.00")));
-    const cof = T("COFINS", T("COFINSOutr", tag("CST", "49") + tag("vBC", "0.00") + tag("pCOFINS", "0.0000") + tag("vCOFINS", "0.00")));
+    // Exportação: PIS/COFINS CST 08 (sem incidência) usam os grupos PISNT/COFINSNT, não os "Outr".
+    const pis = exportacao ? T("PIS", T("PISNT", tag("CST", "08")))
+      : T("PIS", T("PISOutr", tag("CST", "49") + tag("vBC", "0.00") + tag("pPIS", "0.0000") + tag("vPIS", "0.00")));
+    const cof = exportacao ? T("COFINS", T("COFINSNT", tag("CST", "08")))
+      : T("COFINS", T("COFINSOutr", tag("CST", "49") + tag("vBC", "0.00") + tag("pCOFINS", "0.0000") + tag("vCOFINS", "0.00")));
     return `<det nItem="${it.n}">${T("prod", prod)}<imposto>${icms}${pis}${cof}</imposto>${it.info ? tag("infAdProd", txt(it.info, 500)) : ""}</det>`;
   }).join("");
 
@@ -207,6 +243,11 @@ export function montarNfe(p) {
   }).join("")}</pag>`;
 
   const infCpl = p.infCpl ? `<infAdic>${tag("infCpl", txt(p.infCpl, 2000))}</infAdic>` : "";
-  const inf = `<infNFe Id="${id}" versao="4.00"><ide>${ide}</ide><emit>${emit}</emit><dest>${dest}</dest>${dets}${total}${transp}${pag}${infCpl}</infNFe>`;
+  // Grupo exporta: logo depois de infAdic (ordem do layout: infAdic, exporta, compra, cana, infRespTec…).
+  const ex = p.exporta || {};
+  const exporta = exportacao
+    ? T("exporta", tag("UFSaidaPais", String(ex.uf_saida || "").toUpperCase()) + tag("xLocExporta", txt(ex.local, 60)) + tag("xLocDespacho", txt(ex.despacho, 60)))
+    : "";
+  const inf = `<infNFe Id="${id}" versao="4.00"><ide>${ide}</ide><emit>${emit}</emit><dest>${dest}</dest>${dets}${total}${transp}${pag}${infCpl}${exporta}</infNFe>`;
   return { xml: `<NFe xmlns="http://www.portalfiscal.inf.br/nfe">${inf}</NFe>`, chave, id, totais: tot, dh };
 }
