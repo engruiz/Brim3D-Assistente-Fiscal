@@ -67,6 +67,9 @@ export function validarPayload(p) {
     if (!String(ex.local || "").trim()) e.push("Exportação: informe o local de embarque (ex.: Correios – Exporta Fácil).");
     (p.itens || []).forEach((it, i) => {
       if (it.cfop && !/^7\d{3}$/.test(String(it.cfop))) e.push(`Item ${i + 1}: na exportação o CFOP precisa começar com 7 (7101 ou 7102).`);
+      // Rejeição 817: no comércio exterior a unidade tributável tem que ser a estatística do NCM (ex.: KG), com a quantidade nela.
+      if (!String(it.unidade_trib ?? "").trim() || !(Number(it.qtd_trib) > 0))
+        e.push(`Item ${i + 1}: na exportação informe a unidade tributável (a estatística do NCM, em geral KG) e a quantidade nela (peso líquido em kg).`);
     });
   } else {
     const doc = onlyDigits(d.doc);
@@ -90,7 +93,7 @@ export function validarPayload(p) {
  *   ambiente, numero, serie, natOp, finNFe, indPres, indIntermed, dhEmi?, cNF?,
  *   empresa:{cnpj,razao,fantasia,ie,logradouro,numero,complemento,bairro,cod_municipio,municipio,uf,cep,fone},
  *   dest:{doc,nome,ie,ind_ie,email,fone,logradouro,numero,complemento,bairro,cod_municipio,municipio,uf,cep},
- *   itens:[{codigo,descricao,ncm,cfop?,unidade,qtd,valor_unit,desconto,csosn?,origem?}],
+ *   itens:[{codigo,descricao,ncm,cfop?,unidade,qtd,valor_unit,desconto,csosn?,origem?, unidade_trib?,qtd_trib? (exportação)}],
  *   frete:{valor,modalidade,transportadora?:{doc,nome,ie,endereco,municipio,uf}}, volumes:{qtd,especie,marca,pesoL,pesoB},
  *   pagamentos:[{forma,valor}], infCpl, desconto_total?
  * }
@@ -128,6 +131,10 @@ export function montarNfe(p) {
     unidade: String(it.unidade || "UN").toUpperCase(),
     qtd: Number(it.qtd),
     vUn: Number(it.valor_unit),
+    // Exportação: unidade/quantidade TRIBUTÁVEIS pela tabela do NCM (ex.: KG e peso líquido); a comercial segue em uCom/qCom.
+    // Nota nacional: igual à comercial, como sempre foi.
+    uTrib: exportacao && String(it.unidade_trib ?? "").trim() ? String(it.unidade_trib).trim().toUpperCase() : String(it.unidade || "UN").toUpperCase(),
+    qTrib: exportacao && Number(it.qtd_trib) > 0 ? Math.round(Number(it.qtd_trib) * 10000) / 10000 : Number(it.qtd),
     vProd: brutos[i],
     vDesc: descontos[i],
     vFrete: fretes[i],
@@ -191,8 +198,8 @@ export function montarNfe(p) {
     const prod =
       tag("cProd", txt(it.codigo, 60)) + tag("cEAN", "SEM GTIN") + tag("xProd", txt(it.descricao, 120)) + tag("NCM", it.ncm) +
       tag("CFOP", it.cfop) + tag("uCom", txt(it.unidade, 6)) + tag("qCom", d4(it.qtd)) + tag("vUnCom", d10(it.vUn)) +
-      tag("vProd", d2(it.vProd)) + tag("cEANTrib", "SEM GTIN") + tag("uTrib", txt(it.unidade, 6)) + tag("qTrib", d4(it.qtd)) +
-      tag("vUnTrib", d10(it.vUn)) + (it.vFrete > 0 ? tag("vFrete", d2(it.vFrete)) : "") +
+      tag("vProd", d2(it.vProd)) + tag("cEANTrib", "SEM GTIN") + tag("uTrib", txt(it.uTrib, 6)) + tag("qTrib", d4(it.qTrib)) +
+      tag("vUnTrib", d10(it.qTrib === it.qtd ? it.vUn : it.vProd / it.qTrib)) + (it.vFrete > 0 ? tag("vFrete", d2(it.vFrete)) : "") +
       (it.vDesc > 0 ? tag("vDesc", d2(it.vDesc)) : "") + tag("indTot", "1");
     const icms = T("ICMS", T("ICMSSN" + (it.csosn === "900" ? "900" : "102"), tag("orig", it.origem) + tag("CSOSN", it.csosn) + (it.csosn === "900" ? tag("modBC", "3") + tag("vBC", "0.00") + tag("pICMS", "0.0000") + tag("vICMS", "0.00") : "")));
     // Exportação: PIS/COFINS CST 08 (sem incidência) usam os grupos PISNT/COFINSNT, não os "Outr".
